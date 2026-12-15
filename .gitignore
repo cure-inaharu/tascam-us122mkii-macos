@@ -1,0 +1,12 @@
+# Build outputs
+driver/build/
+probe_us122
+test_stream
+*.o
+*.dSYM/
+
+# Cloned reference repository
+ref_us144mkii/
+
+# macOS
+.DS_Store
