@@ -27,7 +27,7 @@
 #define BYTES_PER_FRAME 6
 #define MAX_PACKET_SIZE 78
 
-#define NUM_URBS            4
+#define NUM_URBS            8
 #define MICROFRAMES_PER_URB 16  /* 2ms per URB (multiple of 8 for USB HS) */
 #define MS_PER_URB          (MICROFRAMES_PER_URB / 8)
 
@@ -47,7 +47,18 @@ static uint32_t g_current_rate = 48000;
 static uint32_t g_accum = 0;
 static UInt64 g_out_frame_cursor = 0;
 static UInt64 g_in_frame_cursor = 0;
-static int g_consecutive_errors = 0;
+static int g_out_consecutive_errors = 0;
+static int g_in_consecutive_errors = 0;
+
+static void resync_frame_cursor(IOUSBInterfaceInterface300 **intf, UInt64 *cursor) {
+    UInt64 busFrame = 0;
+    AbsoluteTime atTime;
+    if ((*intf)->GetBusFrameNumber(intf, &busFrame, &atTime) == kIOReturnSuccess) {
+        if (*cursor < busFrame + 4 || *cursor > busFrame + 100) {
+            *cursor = busFrame + 16;
+        }
+    }
+}
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -182,15 +193,16 @@ static void out_callback(void *refcon, IOReturn result, void *arg0) {
     IsochUrb *u = (IsochUrb *)refcon;
     if (result == kIOReturnSuccess) {
         atomic_fetch_add_explicit(&g_shm->out_urbs_ok, 1, memory_order_relaxed);
-        g_consecutive_errors = 0;
+        g_out_consecutive_errors = 0;
     } else {
         atomic_fetch_add_explicit(&g_shm->out_urbs_err, 1, memory_order_relaxed);
-        g_consecutive_errors++;
-        if (result == kIOReturnAborted || result == kIOReturnNoDevice || result == kIOReturnNotResponding || g_consecutive_errors > 20) {
+        g_out_consecutive_errors++;
+        if (result == kIOReturnAborted || result == kIOReturnNoDevice || result == kIOReturnNotResponding || g_out_consecutive_errors > 20) {
             g_streaming = 0;
             CFRunLoopStop(CFRunLoopGetCurrent());
             return;
         }
+        resync_frame_cursor(u->intf, &g_out_frame_cursor);
     }
 
     if (!g_streaming || g_quit) return;
@@ -209,22 +221,26 @@ static void out_callback(void *refcon, IOReturn result, void *arg0) {
 static void in_callback(void *refcon, IOReturn result, void *arg0) {
     (void)arg0;
     IsochUrb *u = (IsochUrb *)refcon;
-    if (result == kIOReturnSuccess) {
+    if (result == kIOReturnSuccess || result == kIOReturnUnderrun) {
         atomic_fetch_add_explicit(&g_shm->in_urbs_ok, 1, memory_order_relaxed);
-        g_consecutive_errors = 0;
+        g_in_consecutive_errors = 0;
 
         uint32_t io_running = atomic_load_explicit(&g_shm->io_running, memory_order_relaxed);
         if (io_running) {
             uint64_t wpos = atomic_load_explicit(&g_shm->in_write_pos, memory_order_relaxed);
             const uint8_t *p = u->buf;
             for (int i = 0; i < MICROFRAMES_PER_URB; i++) {
+                IOReturn st = u->frames[i].frStatus;
                 uint32_t act = u->frames[i].frActCount;
-                uint32_t nframes = act / BYTES_PER_FRAME;
-                for (uint32_t f = 0; f < nframes; f++) {
-                    uint32_t idx = (uint32_t)(wpos & US122_RING_MASK) * US122_CHANNELS;
-                    g_shm->in_buf[idx]     = s24_to_float(p + f * 6);
-                    g_shm->in_buf[idx + 1] = s24_to_float(p + f * 6 + 3);
-                    wpos++;
+                if ((st == kIOReturnSuccess || st == kIOReturnUnderrun) &&
+                    act >= BYTES_PER_FRAME && act <= MAX_PACKET_SIZE) {
+                    uint32_t nframes = act / BYTES_PER_FRAME;
+                    for (uint32_t f = 0; f < nframes; f++) {
+                        uint32_t idx = (uint32_t)(wpos & US122_RING_MASK) * US122_CHANNELS;
+                        g_shm->in_buf[idx]     = s24_to_float(p + f * 6);
+                        g_shm->in_buf[idx + 1] = s24_to_float(p + f * 6 + 3);
+                        wpos++;
+                    }
                 }
                 p += MAX_PACKET_SIZE;
             }
@@ -232,12 +248,13 @@ static void in_callback(void *refcon, IOReturn result, void *arg0) {
         }
     } else {
         atomic_fetch_add_explicit(&g_shm->in_urbs_err, 1, memory_order_relaxed);
-        g_consecutive_errors++;
-        if (result == kIOReturnAborted || result == kIOReturnNoDevice || result == kIOReturnNotResponding || g_consecutive_errors > 20) {
+        g_in_consecutive_errors++;
+        if (result == kIOReturnAborted || result == kIOReturnNoDevice || result == kIOReturnNotResponding || g_in_consecutive_errors > 20) {
             g_streaming = 0;
             CFRunLoopStop(CFRunLoopGetCurrent());
             return;
         }
+        resync_frame_cursor(u->intf, &g_in_frame_cursor);
     }
 
     if (!g_streaming || g_quit) return;
@@ -425,7 +442,8 @@ static int run_device_session(void) {
 
     while (!g_quit) {
         g_need_restart = 0;
-        g_consecutive_errors = 0;
+        g_out_consecutive_errors = 0;
+        g_in_consecutive_errors = 0;
 
         uint32_t target_rate = atomic_load(&g_shm->requested_rate);
         if (target_rate != 44100 && target_rate != 48000 && target_rate != 88200 && target_rate != 96000) {

@@ -50,6 +50,10 @@ static Float64                  gDevice_HostTicksPerFrame = 0.0;
 static _Atomic float            gVolume_MasterScalar = 1.0f;
 static _Atomic uint32_t         gMute_Master = 0;
 
+static int                      gIn_Primed = 0;
+static float                    gIn_LastL = 0.0f;
+static float                    gIn_LastR = 0.0f;
+
 static US122Shm                *gShm = NULL;
 
 /* ========================================================================= */
@@ -843,6 +847,9 @@ static OSStatus Driver_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectI
     if (gDevice_IOClientCount == 0) {
         gDevice_NumberTimeStamps = 0;
         gDevice_AnchorHostTime = mach_absolute_time();
+        gIn_Primed = 0;
+        gIn_LastL = 0.0f;
+        gIn_LastR = 0.0f;
         if (gShm) {
             uint64_t outW = atomic_load(&gShm->out_write_pos);
             atomic_store(&gShm->out_read_pos, outW);
@@ -942,11 +949,11 @@ static OSStatus Driver_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioO
 
         uint64_t wpos = atomic_load_explicit(&gShm->in_write_pos, memory_order_acquire);
         uint64_t rpos = atomic_load_explicit(&gShm->in_read_pos, memory_order_relaxed);
+        uint64_t max_buf = (gDevice_SampleRate >= 88200.0) ? 4096 : 2048;
+        uint64_t target_buf = (gDevice_SampleRate >= 88200.0) ? 1536 : 768;
 
         if (wpos > rpos) {
             uint64_t avail = wpos - rpos;
-            uint64_t max_buf = (gDevice_SampleRate >= 88200.0) ? 2048 : 1024;
-            uint64_t target_buf = (gDevice_SampleRate >= 88200.0) ? 768 : 384;
             if (avail > max_buf) {
                 rpos = wpos - target_buf;
                 atomic_fetch_add_explicit(&gShm->in_overruns, 1, memory_order_relaxed);
@@ -955,16 +962,36 @@ static OSStatus Driver_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioO
             rpos = wpos;
         }
 
+        if (!gIn_Primed) {
+            if (wpos > rpos && (wpos - rpos) >= target_buf) {
+                gIn_Primed = 1;
+            } else {
+                memset(buf, 0, inIOBufferFrameSize * US122_CHANNELS * sizeof(Float32));
+                atomic_store_explicit(&gShm->in_read_pos, rpos, memory_order_release);
+                return kAudioHardwareNoError;
+            }
+        }
+
+        int underran = 0;
         for (UInt32 f = 0; f < inIOBufferFrameSize; f++) {
             if (rpos < wpos) {
                 uint32_t idx = (uint32_t)(rpos & US122_RING_MASK) * US122_CHANNELS;
-                buf[f * 2]     = gShm->in_buf[idx];
-                buf[f * 2 + 1] = gShm->in_buf[idx + 1];
+                gIn_LastL = gShm->in_buf[idx];
+                gIn_LastR = gShm->in_buf[idx + 1];
+                buf[f * 2]     = gIn_LastL;
+                buf[f * 2 + 1] = gIn_LastR;
                 rpos++;
             } else {
-                buf[f * 2]     = 0.0f;
-                buf[f * 2 + 1] = 0.0f;
+                /* Soft decay instead of hard zero-insertion on underrun */
+                gIn_LastL *= 0.9f;
+                gIn_LastR *= 0.9f;
+                buf[f * 2]     = gIn_LastL;
+                buf[f * 2 + 1] = gIn_LastR;
+                underran = 1;
             }
+        }
+        if (underran) {
+            gIn_Primed = 0;
         }
         atomic_store_explicit(&gShm->in_read_pos, rpos, memory_order_release);
     }
